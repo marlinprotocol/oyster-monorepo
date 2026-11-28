@@ -168,7 +168,12 @@ else
     echo "[setup.sh] No Docker images to load"
 fi
 
-# start docker compose
-/app/supervisord ctl -c /etc/supervisord.conf start compose
+# start docker compose, if there is a compose file
+# an enclave with nothing to run would otherwise restart compose forever
+if [ -f /app/docker-compose.yml ]; then
+    /app/supervisord ctl -c /etc/supervisord.conf start compose
+else
+    echo "[setup.sh] no compose file, not starting compose"
+fi
 
 wait $SUPERVISOR_PID
