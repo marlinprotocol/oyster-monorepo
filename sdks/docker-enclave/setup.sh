@@ -130,14 +130,14 @@ sleep 2
 
 # give the derive server some time to get its seed so apps can use it from the start
 # the kms being down should not stop the boot, carry on after 30 seconds
-attempt=1
+# a deadline rather than a count of attempts, each attempt can take up to 2 seconds
+deadline=$(($(date +%s) + 30))
 until wget -q -T 2 -O /dev/null "http://127.0.0.1:1100/derive/x25519?path=oyster.boot-probe"; do
-    if [ "$attempt" -ge 30 ]; then
+    if [ "$(date +%s)" -ge "$deadline" ]; then
         echo "[setup.sh] derive server is not ready, continuing without it"
         break
     fi
     echo "[setup.sh] Waiting for derive server..."
-    attempt=$((attempt + 1))
     sleep 1
 done
 
