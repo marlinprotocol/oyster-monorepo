@@ -28,36 +28,78 @@ pub async fn fetch_logs_with_offset(
         1
     };
 
-    let mut logs: Vec<String> = Vec::new();
+    let mut history = History {
+        logs: Vec::new(),
+        offset,
+        start_log_id,
+        last_id: 0,
+    };
 
-    // older logs might be in the rotated file
-    for (path, required) in [
-        (rotated_path(enclave_log_file_path), false),
-        (enclave_log_file_path.to_owned(), true),
-    ] {
-        let file = match File::open(&path).await {
-            Ok(file) => file,
-            Err(_) if !required => continue,
-            Err(e) => return Err(e).context("http server: failed to open enclave log file"),
-        };
-        let mut reader = BufReader::new(file).lines();
+    // open the current file before the rotated one
+    // a rotation in between then shows the same file twice, which the ids sort out
+    // the other way round the logs of the file that was current would be skipped
+    let current = File::open(enclave_log_file_path)
+        .await
+        .context("http server: failed to open enclave log file")?;
+    let current_inode = current.metadata().await.map(|m| m.ino()).ok();
+    let mut current = BufReader::new(current).lines();
+    let first_line = current.next_line().await?;
 
-        while let Some(line) = reader.next_line().await? {
-            if logs.len() >= offset {
-                return Ok(logs);
-            }
-            // skip anything that is not a log line instead of failing the request
-            let Some((current_log_id, message)) = parse_log_line(&line) else {
-                continue;
-            };
-            if current_log_id >= start_log_id {
-                let log_entry = format!("[{}] {}", current_log_id, message);
-                logs.push(log_entry);
+    // older logs might be in the rotated file, read it only if they are asked for
+    let first_id = first_line
+        .as_deref()
+        .and_then(parse_log_line)
+        .map(|(id, _)| id);
+    if first_id.is_none_or(|id| id > start_log_id) {
+        if let Ok(rotated) = File::open(rotated_path(enclave_log_file_path)).await {
+            if rotated.metadata().await.map(|m| m.ino()).ok() != current_inode {
+                let mut rotated = BufReader::new(rotated).lines();
+                while let Some(line) = rotated.next_line().await? {
+                    if history.add(&line) {
+                        return Ok(history.logs);
+                    }
+                }
             }
         }
     }
 
-    Ok(logs)
+    if let Some(line) = first_line {
+        if history.add(&line) {
+            return Ok(history.logs);
+        }
+    }
+    while let Some(line) = current.next_line().await? {
+        if history.add(&line) {
+            return Ok(history.logs);
+        }
+    }
+
+    Ok(history.logs)
+}
+
+struct History {
+    logs: Vec<String>,
+    offset: usize,
+    start_log_id: u64,
+    // ids only go up, anything at or below this was seen already
+    last_id: u64,
+}
+
+impl History {
+    // returns true once enough logs are collected
+    fn add(&mut self, line: &str) -> bool {
+        if self.logs.len() >= self.offset {
+            return true;
+        }
+        // skip anything that is not a log line instead of failing the request
+        if let Some((id, message)) = parse_log_line(line) {
+            if id >= self.start_log_id && id > self.last_id {
+                self.logs.push(format!("[{}] {}", id, message));
+                self.last_id = id;
+            }
+        }
+        self.logs.len() >= self.offset
+    }
 }
 
 // the writer moves the log file aside once it is full and starts a new one
@@ -269,6 +311,41 @@ mod tests {
         assert_eq!(logs.len(), 20);
         assert_eq!(logs[0], "[21] line 21");
         assert_eq!(logs[19], "[40] line 40");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rotated_path(&path));
+    }
+
+    #[tokio::test]
+    async fn history_does_not_read_the_rotated_file_when_not_needed() {
+        let path = test_path("rotated-unneeded");
+        // anything read from the rotated file would show up first
+        std::fs::write(rotated_path(&path), "[75] stale\n").unwrap();
+        std::fs::write(&path, lines(51..=100)).unwrap();
+
+        let logs = fetch_logs_with_offset(&path, 81, 10).await.unwrap();
+
+        assert_eq!(logs.len(), 10);
+        assert_eq!(logs[0], "[71] line 71");
+        assert_eq!(logs[4], "[75] line 75");
+        assert_eq!(logs[9], "[80] line 80");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rotated_path(&path));
+    }
+
+    #[tokio::test]
+    async fn history_reads_a_file_seen_twice_once() {
+        // a rotation between the two opens shows the same file as current and rotated
+        let path = test_path("rotated-twice");
+        std::fs::write(&path, lines(11..=20)).unwrap();
+        std::fs::hard_link(&path, rotated_path(&path)).unwrap();
+
+        let logs = fetch_logs_with_offset(&path, 21, 20).await.unwrap();
+
+        assert_eq!(logs.len(), 10);
+        assert_eq!(logs[0], "[11] line 11");
+        assert_eq!(logs[9], "[20] line 20");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(rotated_path(&path));
