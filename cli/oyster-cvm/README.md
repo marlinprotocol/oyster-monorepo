@@ -68,7 +68,7 @@ Required args:
 
 Optional args:
 - `--docker-images` (list of Docker image .tar file paths)
-- `--init-params` (list of init params in format `<path>:<attest>:<encrypt>:<type>:<value>`)
+- `--init-params` (list of init params in format `<path>:<attest>:<encrypt>:<type>:<value>`; a param with `<attest>` set to 0 has to be under `unattested/`)
 - `--expose-ports` (application ports to expose out of the local container)
 - `--dev-image` (local dev base image to use in format `<image_name>:<image_tag>`)
 - `--container-memory` (memory limit for the local dev container)
@@ -150,6 +150,7 @@ Optional args:
 - `--no-stream`: Disable automatic log streaming in debug mode (requires --debug)
 - `--init-params-encoded`: Base64 encoded init params
 - `--init-params`: List of init params in format `<path>:<attest>:<encrypt>:<type>:<value>`
+  - A param with `<attest>` set to 0 is not covered by the image id, so its path has to start with `unattested/`. The enclave refuses to boot otherwise
 - `--kms-endpoint`: Kms key gen endpoint (default: http://image-v4.kms.box:1101). The KMS is contacted only when an init param is encrypted
 - `--kms-verification-key`: Kms response signature verification key
 - `--docker-compose`: Path to custom docker-compose.yml file
@@ -290,6 +291,7 @@ Optional args:
 - `--arch`: Platform architecture [default: arm64] [possible values: amd64, arm64]
 - `--init-params-encoded`: Base64 encoded init params
 - `--init-params`: List of init params in format `<path>:<attest>:<encrypt>:<type>:<value>`
+  - A param with `<attest>` set to 0 is not covered by the image id, so its path has to start with `unattested/`. The enclave refuses to boot otherwise
 - `--docker-compose`: Path to custom docker-compose.yml file
 - `--contract-address`: Enclave verifier contract address
 - `--chain-id`: Chain ID for KMS contract root server
