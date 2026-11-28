@@ -102,6 +102,12 @@ fn decode(
     let init_params = serde_json::from_str::<InitParamsList>(init_params_str)
         .context("failed to parse init params")?;
 
+    // check every path first, a bad one should fail at once
+    // and not after waiting for the kms
+    for init_param in &init_params.params {
+        check_path(init_param).context("failed to process init params")?;
+    }
+
     // fetch key, only if there is something to decrypt
     // enclaves that do not use encrypted params should not need the kms to boot
     // done before anything is written so a failure here leaves nothing behind
@@ -124,23 +130,6 @@ fn decode(
         .into_iter()
         .map(|init_param| -> Result<Option<[u8; 32]>> {
             info!(init_param.path, "processing");
-
-            // everything should be normal components, no root or current or parent dirs
-            if PathBuf::from(&init_param.path)
-                .components()
-                .any(|x| !matches!(x, Component::Normal(_)))
-            {
-                bail!("invalid path")
-            }
-
-            if !init_param.should_attest {
-                let mut components = Path::new(&init_param.path).components();
-                if components.next() != Some(Component::Normal(UNATTESTED_DIR.as_ref()))
-                    || components.next().is_none()
-                {
-                    bail!("params that are not attested have to be under {UNATTESTED_DIR}/");
-                }
-            }
 
             let path = output_dir.join(&init_param.path);
             // the digest does not depend on where the files get written
@@ -222,6 +211,27 @@ fn decode(
             .as_slice()
     {
         bail!("digest mismatch");
+    }
+
+    Ok(())
+}
+
+fn check_path(init_param: &InitParam) -> Result<()> {
+    // everything should be normal components, no root or current or parent dirs
+    if PathBuf::from(&init_param.path)
+        .components()
+        .any(|x| !matches!(x, Component::Normal(_)))
+    {
+        bail!("invalid path")
+    }
+
+    if !init_param.should_attest {
+        let mut components = Path::new(&init_param.path).components();
+        if components.next() != Some(Component::Normal(UNATTESTED_DIR.as_ref()))
+            || components.next().is_none()
+        {
+            bail!("params that are not attested have to be under {UNATTESTED_DIR}/");
+        }
     }
 
     Ok(())
@@ -513,6 +523,29 @@ mod tests {
             let err = decode(&params, &dir.0, no_key).unwrap_err();
 
             assert!(format!("{err:?}").contains("invalid path"), "{path}");
+        }
+    }
+
+    #[test]
+    fn bad_paths_fail_before_the_key_is_fetched() {
+        for (path, should_attest, msg) in [
+            ("../escape", true, "invalid path"),
+            (".env", false, "have to be under unattested/"),
+        ] {
+            let dir = TestDir::new();
+            // an encrypted param would need the kms, the bad path must fail first
+            let params = init_params(
+                &digest(&[]),
+                &[
+                    param("secret", b"sealed", true, true),
+                    param(path, b"FOO=bar", should_attest, false),
+                ],
+            );
+
+            let err = decode(&params, &dir.0, no_key).unwrap_err();
+
+            assert!(format!("{err:?}").contains(msg), "{path}: {err:?}");
+            assert!(!dir.0.join("secret").exists());
         }
     }
 
