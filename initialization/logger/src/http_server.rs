@@ -102,6 +102,120 @@ impl History {
     }
 }
 
+// id of the first log in a file
+async fn first_log_id(path: &str) -> Option<u64> {
+    let file = File::open(path).await.ok()?;
+    let line = BufReader::new(file).lines().next_line().await.ok()??;
+    parse_log_line(&line).map(|(id, _)| id)
+}
+
+// sends the logs from start_from on, following the file across rotations
+// returns once the receiver is gone
+pub async fn follow_logs(
+    logs_file: &str,
+    script_logs: &str,
+    start_from: u64,
+    tx: tokio::sync::mpsc::Sender<String>,
+) {
+    // id of the next log to send
+    let mut next_id = start_from;
+
+    // the current file is opened before the rotated one, see fetch_logs_with_offset
+    let mut first = File::open(logs_file).await.ok();
+    if let Some(current) = &first {
+        let current_inode = current.metadata().await.map(|m| m.ino()).ok();
+        let needs_rotated = first_log_id(logs_file)
+            .await
+            .is_none_or(|id| id > next_id);
+        if needs_rotated {
+            if let Ok(rotated) = File::open(rotated_path(logs_file)).await {
+                if rotated.metadata().await.map(|m| m.ino()).ok() != current_inode {
+                    let mut rotated = BufReader::new(rotated).lines();
+                    while let Ok(Some(line)) = rotated.next_line().await {
+                        if let Some((id, _)) = parse_log_line(&line) {
+                            if id >= next_id {
+                                next_id = id + 1;
+                                if tx.send(line).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    loop {
+        // Outer loop for retrying on errors and following rotations
+        let opened = match first.take() {
+            Some(file) => Ok(file),
+            None => File::open(logs_file).await,
+        };
+        match opened {
+            Ok(file) => {
+                let inode = file.metadata().await.map(|m| m.ino()).ok();
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                // set once the file was moved aside, it is read to its end before switching
+                let mut draining = false;
+
+                loop {
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => {
+                            if draining {
+                                break; // Break inner loop to open the new file
+                            }
+                            if has_rotated(logs_file, inode).await {
+                                // lines written after the last read are still in the old file
+                                draining = true;
+                                continue;
+                            }
+                            if tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+                        }
+                        Ok(_) => {
+                            if !line.ends_with('\n') {
+                                // rest of the line is not written yet
+                                continue;
+                            }
+                            let trimmed_line = line.trim_end();
+                            // skip logs before the start and ones already sent
+                            let log_id = parse_log_line(trimmed_line).map(|x| x.0);
+                            if log_id.is_none_or(|id| id >= next_id) {
+                                if let Some(id) = log_id {
+                                    next_id = id + 1;
+                                }
+                                if !trimmed_line.is_empty()
+                                    && tx.send(trimmed_line.to_owned()).await.is_err()
+                                {
+                                    return;
+                                }
+                            }
+                            line.clear();
+                        }
+                        Err(e) => {
+                            let _ =
+                                log_message(script_logs, &format!("Error reading line: {}", e))
+                                    .await;
+                            break; // Break inner loop to retry
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let _ = log_message(script_logs, &format!("Error opening log file: {}", e)).await;
+                if tx.is_closed() {
+                    return;
+                }
+                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await; // Wait before retry
+            }
+        }
+    }
+}
+
 // the writer moves the log file aside once it is full and starts a new one
 async fn has_rotated(path: &str, inode: Option<u64>) -> bool {
     tokio::fs::metadata(path)
@@ -187,54 +301,14 @@ pub fn create_routes(
                 .and_then(|id| id.parse::<u64>().ok())
                 .unwrap_or_else(|| log_counter.load(Ordering::Relaxed));
 
+            let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+            tokio::spawn(async move {
+                follow_logs(&logs_file, &script_logs, start_from, tx).await;
+            });
+            // dropping the stream when the client goes away drops rx, which stops follow_logs
             let stream = async_stream::stream! {
-                // id of the next log to send
-                let mut next_id = start_from;
-                loop {  // Outer loop for retrying on errors and following rotations
-                    match File::open(&logs_file).await {
-                        Ok(file) => {
-                            let inode = file.metadata().await.map(|m| m.ino()).ok();
-                            let mut reader = BufReader::new(file);
-                            let mut line = String::new();
-
-                            loop {
-                                match reader.read_line(&mut line).await {
-                                    Ok(0) => {
-                                        if has_rotated(&logs_file, inode).await {
-                                            break;  // Break inner loop to open the new file
-                                        }
-                                        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-                                    }
-                                    Ok(_) => {
-                                        if !line.ends_with('\n') {
-                                            // rest of the line is not written yet
-                                            continue;
-                                        }
-                                        let trimmed_line = line.trim_end();
-                                        // skip logs before the start and ones already sent
-                                        let log_id = parse_log_line(trimmed_line).map(|x| x.0);
-                                        if log_id.is_none_or(|id| id >= next_id) {
-                                            if let Some(id) = log_id {
-                                                next_id = id + 1;
-                                            }
-                                            if !trimmed_line.is_empty() {
-                                                yield Ok::<_, warp::Error>(warp::sse::Event::default().data(trimmed_line));
-                                            }
-                                        }
-                                        line.clear();
-                                    }
-                                    Err(e) => {
-                                        let _ = log_message(&script_logs, &format!("Error reading line: {}", e)).await;
-                                        break;  // Break inner loop to retry
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            let _ = log_message(&script_logs, &format!("Error opening log file: {}", e)).await;
-                            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;  // Wait before retry
-                        }
-                    }
+                while let Some(line) = rx.recv().await {
+                    yield Ok::<_, warp::Error>(warp::sse::Event::default().data(line));
                 }
             };
             warp::sse::reply(warp::sse::keep_alive().stream(stream))
@@ -349,6 +423,68 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(rotated_path(&path));
+    }
+
+    async fn next(rx: &mut tokio::sync::mpsc::Receiver<String>) -> String {
+        tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no log in time")
+            .expect("stream ended")
+    }
+
+    #[tokio::test]
+    async fn stream_replays_logs_from_the_rotated_file() {
+        let path = test_path("stream-replay");
+        let script = test_path("stream-replay-script");
+        std::fs::write(rotated_path(&path), lines(1..=5)).unwrap();
+        std::fs::write(&path, lines(6..=8)).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (p, s) = (path.clone(), script.clone());
+        tokio::spawn(async move { follow_logs(&p, &s, 3, tx).await });
+
+        for i in 3..=8 {
+            assert_eq!(next(&mut rx).await, format!("[{i}] line {i}"));
+        }
+
+        drop(rx);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rotated_path(&path));
+        let _ = std::fs::remove_file(&script);
+    }
+
+    #[tokio::test]
+    async fn stream_reads_the_old_file_to_its_end_after_a_rotation() {
+        let path = test_path("stream-drain");
+        let script = test_path("stream-drain-script");
+        std::fs::write(&path, lines(1..=3)).unwrap();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let (p, s) = (path.clone(), script.clone());
+        tokio::spawn(async move { follow_logs(&p, &s, 1, tx).await });
+
+        for i in 1..=3 {
+            assert_eq!(next(&mut rx).await, format!("[{i}] line {i}"));
+        }
+        // let the reader reach the end of the file and wait
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+        // one more line in the old file, then a rotation, all before the reader looks again
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"[4] line 4\n").unwrap();
+        }
+        std::fs::rename(&path, rotated_path(&path)).unwrap();
+        std::fs::write(&path, lines(5..=5)).unwrap();
+
+        assert_eq!(next(&mut rx).await, "[4] line 4");
+        assert_eq!(next(&mut rx).await, "[5] line 5");
+
+        drop(rx);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(rotated_path(&path));
+        let _ = std::fs::remove_file(&script);
     }
 
     #[tokio::test]
