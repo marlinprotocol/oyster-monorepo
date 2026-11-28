@@ -79,11 +79,12 @@ fn run() -> Result<()> {
     let derive_endpoint = args.derive_endpoint;
     let timeout = Duration::from_secs(args.key_fetch_timeout_secs);
     decode(&init_params_str, Path::new(&args.output_dir), || {
+        let agent = derive_agent();
         retry_with_backoff(
             timeout,
             KEY_FETCH_INITIAL_BACKOFF,
             KEY_FETCH_MAX_BACKOFF,
-            || fetch_encryption_key(&derive_endpoint),
+            || fetch_encryption_key(&agent, &derive_endpoint),
         )
     })
 }
@@ -254,14 +255,17 @@ fn retry_with_backoff<T>(
     }
 }
 
-fn fetch_encryption_key(endpoint: &str) -> Result<[u8; 32]> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+// one agent for all attempts of a key fetch
+fn derive_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .timeout_global(Some(KEY_FETCH_REQUEST_TIMEOUT))
         // the derive server is local, never go through a proxy from the env
         .proxy(None)
         .build()
-        .into();
+        .into()
+}
 
+fn fetch_encryption_key(agent: &ureq::Agent, endpoint: &str) -> Result<[u8; 32]> {
     agent
         .get(endpoint.to_owned() + "/derive/x25519")
         .query("path", "oyster.init-params")
@@ -697,6 +701,7 @@ mod tests {
         let dir = TestDir::new();
         let (pk, sk) = keypair();
         let endpoint = flaky_derive_server(3, sk);
+        let agent = derive_agent();
         let params = init_params(
             &digest(&[("secret", b"hunter2")]),
             &[param("secret", &seal(b"hunter2", &pk), true, true)],
@@ -707,7 +712,7 @@ mod tests {
                 Duration::from_secs(10),
                 Duration::from_millis(10),
                 Duration::from_millis(50),
-                || fetch_encryption_key(&endpoint),
+                || fetch_encryption_key(&agent, &endpoint),
             )
         })
         .unwrap();
@@ -721,12 +726,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         drop(listener);
+        let agent = derive_agent();
 
         let err = retry_with_backoff(
             Duration::from_millis(200),
             Duration::from_millis(10),
             Duration::from_millis(50),
-            || fetch_encryption_key(&endpoint),
+            || fetch_encryption_key(&agent, &endpoint),
         )
         .unwrap_err();
 
