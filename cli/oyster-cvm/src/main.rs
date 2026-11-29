@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand};
 use commands::{
     build::BuildArgs, deploy::DeployArgs, deposit::DepositArgs, derive::KmsDeriveArgs,
     doctor::DoctorArgs, image_id::ImageArgs, kms_contract::KmsContractArgs, list::ListArgs,
-    log::LogArgs, simulate::SimulateArgs, stop::StopArgs, update::UpdateArgs, upload::UploadArgs,
-    verify::VerifyArgs, withdraw::WithdrawArgs,
+    log::LogArgs, simulate::SimulateArgs, stop::StopArgs, terms::TermsArgs, update::UpdateArgs,
+    upload::UploadArgs, verify::VerifyArgs, withdraw::WithdrawArgs,
 };
 
 mod args;
@@ -52,6 +52,7 @@ enum Commands {
     ComputeImageId(ImageArgs),
     KmsDerive(KmsDeriveArgs),
     KmsContract(KmsContractArgs),
+    Terms(TermsArgs),
 }
 
 #[tokio::main]
@@ -77,6 +78,7 @@ async fn main() -> Result<()> {
         Commands::ComputeImageId(args) => commands::image_id::compute_image_id(args),
         Commands::KmsDerive(args) => commands::derive::kms_derive(args).await,
         Commands::KmsContract(args) => commands::kms_contract::kms_contract(args).await,
+        Commands::Terms(args) => commands::terms::terms(args).await,
     };
 
     if let Err(e) = result {
@@ -109,6 +111,35 @@ mod tests {
         assert!(Cli::try_parse_from(base).is_err());
         // a decimal number is not accepted as base units
         assert!(Cli::try_parse_from(base.iter().chain(&["--amount", "1.5"])).is_err());
+    }
+
+    #[test]
+    fn terms_sign_args() {
+        let base = [
+            "oyster-cvm",
+            "terms",
+            "sign",
+            "--wallet-file",
+            "k",
+            "--terms-url",
+            "https://example.com/v1.txt",
+            "--terms-version",
+            "1",
+        ];
+        assert!(Cli::try_parse_from(base.iter().chain(&["--effective-at", "1796000000"])).is_ok());
+        assert!(
+            Cli::try_parse_from(base.iter().chain(&[
+                "--effective-at",
+                "1796000000",
+                "--document",
+                "terms.txt",
+                "--chain-id",
+                "421614"
+            ]))
+            .is_ok()
+        );
+        // effective time is required
+        assert!(Cli::try_parse_from(base).is_err());
     }
 
     #[test]
