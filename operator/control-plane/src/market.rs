@@ -587,6 +587,7 @@ async fn job_manager(
 
             // a new terms version takes effect
             () = sleep(terms_timeout), if terms_timer => {
+                state.terms_due = None;
                 state.terms_check(false);
             }
 
@@ -595,6 +596,8 @@ async fn job_manager(
                 if res.is_err() {
                     terms_changes = None;
                 } else {
+                    // the versions may have changed, wait for the next one from now
+                    state.terms_due = None;
                     state.terms_check(false);
                 }
             }
@@ -757,6 +760,9 @@ struct JobState<'a> {
     metadata_terms: Option<String>,
     // set while the job is held back for terms, no instance runs then
     terms_hold: Option<TermsHold>,
+    // the effective time of the version this job waits for, kept until it has been judged so
+    // that a wake-up for another reason around that second cannot skip it
+    terms_due: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -802,13 +808,18 @@ impl<'a> JobState<'a> {
             opened_at: 0,
             metadata_terms: None,
             terms_hold: None,
+            terms_due: None,
         }
     }
 
-    fn terms_change_duration(&self) -> Option<Duration> {
+    // time till the version this job waits for takes effect, zero once it is due
+    fn terms_change_duration(&mut self) -> Option<Duration> {
         let terms = self.terms.as_ref()?;
         let now = self.context.now_timestamp().as_secs();
-        let at = terms.next_change_after(now)?;
+        if self.terms_due.is_none() {
+            self.terms_due = terms.next_change_after(now);
+        }
+        let at = self.terms_due?;
         Some(Duration::from_secs(at.saturating_sub(now)))
     }
 
@@ -2134,7 +2145,10 @@ mod tests {
         // metadata fails to parse, the job is left with the default region
         // which this operator does not run
         let logs = vec![
-            (0, Action::Open("not json".to_string(), 31000000000000u64, 31000u64, 0)),
+            (
+                0,
+                Action::Open("not json".to_string(), 31000000000000u64, 31000u64, 0),
+            ),
             (505, Action::Close),
         ];
 
@@ -2300,14 +2314,27 @@ mod tests {
         let min_rate = U256::from(29997916666666u64);
 
         assert_eq!(
-            market::compute_bandwidth(U256::from(31000000000000u64), min_rate, "ap-south-1", &gb_rates),
+            market::compute_bandwidth(
+                U256::from(31000000000000u64),
+                min_rate,
+                "ap-south-1",
+                &gb_rates
+            ),
             76
         );
         // exactly the min rate
-        assert_eq!(market::compute_bandwidth(min_rate, min_rate, "ap-south-1", &gb_rates), 0);
+        assert_eq!(
+            market::compute_bandwidth(min_rate, min_rate, "ap-south-1", &gb_rates),
+            0
+        );
         // region without a bandwidth rate
         assert_eq!(
-            market::compute_bandwidth(U256::from(31000000000000u64), min_rate, "us-east-1", &gb_rates),
+            market::compute_bandwidth(
+                U256::from(31000000000000u64),
+                min_rate,
+                "us-east-1",
+                &gb_rates
+            ),
             0
         );
         // zero bandwidth rate in the rates file
@@ -2355,7 +2382,9 @@ mod tests {
             assert!(market::validate_image_url(url).is_err(), "{url}");
         }
 
-        assert!(market::validate_image_url(&format!("https://e.com/{}", "a".repeat(2048))).is_err());
+        assert!(
+            market::validate_image_url(&format!("https://e.com/{}", "a".repeat(2048))).is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3994,6 +4023,38 @@ mod tests {
                 })
             );
             assert_eq!(status_state(&seen[1]), Some(JobTermsState::Ok));
+        }
+
+        // a wake-up for another reason just after the new version took effect, but before the
+        // terms timer fired, must not drop the pending check
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_due_version_is_kept_until_judged() {
+            let start = Instant::now();
+            let context = super::TestSystemContext { start };
+            let regions = vec!["ap-south-1".to_owned()];
+            let mut state = market::JobState::new(
+                &context,
+                market::JobId {
+                    id: "0x01".into(),
+                    operator: "abc".into(),
+                    contract: "xyz".into(),
+                    chain: "123".into(),
+                },
+                300,
+                &regions,
+            );
+            let gate: Arc<dyn market::TermsGate> = new_terms(Some(0)).await;
+            state.terms = Some(gate);
+
+            tokio::time::advance(Duration::from_millis(500_400)).await;
+            assert_eq!(
+                state.terms_change_duration(),
+                Some(Duration::from_secs(500))
+            );
+
+            // v2 took effect at 1000, the job wakes at 1000.2 before its timer
+            tokio::time::advance(Duration::from_millis(499_800)).await;
+            assert_eq!(state.terms_change_duration(), Some(Duration::ZERO));
         }
 
         #[tokio::test(start_paused = true)]
