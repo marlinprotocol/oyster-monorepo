@@ -1,0 +1,118 @@
+# Builds the oyster-cvm binaries for a release tag and attaches them to a GitHub Release.
+# Run it by hand from the Actions tab with a tag such as oyster-cvm-v5.1.0.
+name: oyster-cvm release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, oyster-cvm-vX.Y.Z (it must already exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check the tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$TAG" =~ ^oyster-cvm-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::tag must look like oyster-cvm-v5.1.0, got $TAG"
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null; then
+            echo "::error::tag $TAG does not exist"
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            package: packages.x86_64-linux.musl.cli.oyster-cvm.default
+            suffix: linux_amd64
+          - runner: ubuntu-24.04-arm
+            package: packages.aarch64-linux.musl.cli.oyster-cvm.default
+            suffix: linux_arm64
+          - runner: macos-14
+            package: packages.aarch64-darwin.default.cli.oyster-cvm.default
+            suffix: darwin_arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@17fe5fb4a23ad6cbbe47d6b3f359611ad276644c # v31.4.0
+
+      - name: Build
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: nix build --print-build-logs ".#$PACKAGE"
+
+      - name: Check the version and name the binary
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          out="$(./result/bin/oyster-cvm --version)"
+          echo "$out"
+          if [ "$out" != "oyster-cvm $VERSION" ]; then
+            echo "::error::the binary reports '$out', expected 'oyster-cvm $VERSION'"
+            exit 1
+          fi
+          mkdir dist
+          name="oyster-cvm_v${VERSION}_${SUFFIX}"
+          cp result/bin/oyster-cvm "dist/$name"
+          (cd dist && shasum -a 256 "$name" > "$name.sha256")
+          cat "dist/$name.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: oyster-cvm-${{ matrix.suffix }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: oyster-cvm-*
+          path: dist
+          merge-multiple: true
+
+      - name: Attach the binaries to the release
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./* --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" ./* -R "$GITHUB_REPOSITORY" \
+              --title "oyster-cvm v$VERSION" \
+              --notes "oyster-cvm v$VERSION binaries for Linux (x86_64, arm64) and macOS (Apple silicon). Checksums are in SHA256SUMS."
+          fi
