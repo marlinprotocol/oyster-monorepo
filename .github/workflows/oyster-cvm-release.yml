@@ -47,7 +47,7 @@ jobs:
           - runner: ubuntu-24.04-arm
             package: packages.aarch64-linux.musl.cli.oyster-cvm.default
             suffix: linux_arm64
-          - runner: macos-14
+          - runner: macos-latest
             package: packages.aarch64-darwin.default.cli.oyster-cvm.default
             suffix: darwin_arm64
     runs-on: ${{ matrix.runner }}
