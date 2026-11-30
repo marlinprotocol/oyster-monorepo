@@ -16,6 +16,10 @@ pub struct DevArgs {
     /// Path to the input file to send to the worker
     #[clap(short, long)]
     input_file: Option<String>,
+
+    /// Docker image that runs workerd. Build your own from cli/oyster-serverless/workerd-docker-setup
+    #[clap(long, default_value = "sagarparker/serverless_workerd")]
+    image: String,
 }
 
 fn cleanup_container(container_id: &str) {
@@ -105,7 +109,7 @@ pub async fn run_dev(args: DevArgs) -> Result<()> {
         .arg(format!("{}:8080", port))
         .arg("-v")
         .arg(format!("{}:/app/worker.js", worker_abs_path.display()))
-        .arg("sagarparker/serverless_workerd")
+        .arg(&args.image)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit()) // Show pull progress on stderr
         .spawn()

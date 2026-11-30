@@ -79,6 +79,14 @@ Below are the steps for developing and testing your oyster-serverless functions.
 
     **Arguments:**
     - `input-file` (Optional) : Input file path for the workerd program.
+    - `image` (Optional) : Docker image that runs workerd. Defaults to `sagarparker/serverless_workerd`.
+
+    To use an image built from this repository instead, build it from `workerd-docker-setup` and pass its name:
+
+    ```bash
+    docker build --platform linux/amd64 -t oyster-serverless-dev cli/oyster-serverless/workerd-docker-setup
+    oyster-serverless dev --image oyster-serverless-dev
+    ```
 
 
 
