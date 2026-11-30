@@ -1,12 +1,13 @@
-# Builds the oyster-cvm binaries for a release tag and attaches them to a GitHub Release.
-# Run it by hand from the Actions tab with a tag such as oyster-cvm-v5.1.0.
-name: oyster-cvm release
+# Builds the binaries of a CLI release tag and attaches them to a GitHub Release.
+# Run it by hand from the Actions tab with a tag such as oyster-cvm-v5.1.0 or
+# oyster-serverless-v0.2.0. The part of the tag before -v names the CLI under cli/.
+name: CLI release
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag, oyster-cvm-vX.Y.Z (it must already exist)"
+        description: "Release tag, oyster-cvm-vX.Y.Z or oyster-serverless-vX.Y.Z (it must already exist)"
         required: true
         type: string
 
@@ -17,6 +18,7 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     outputs:
+      cli: ${{ steps.version.outputs.cli }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check the tag
@@ -25,15 +27,16 @@ jobs:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! [[ "$TAG" =~ ^oyster-cvm-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::tag must look like oyster-cvm-v5.1.0, got $TAG"
+          if ! [[ "$TAG" =~ ^(oyster-cvm|oyster-serverless)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::tag must look like oyster-cvm-v5.1.0 or oyster-serverless-v0.2.0, got $TAG"
             exit 1
           fi
           if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null; then
             echo "::error::tag $TAG does not exist"
             exit 1
           fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "cli=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          echo "version=${BASH_REMATCH[2]}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -42,13 +45,13 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-24.04
-            package: packages.x86_64-linux.musl.cli.oyster-cvm.uncompressed
+            system: x86_64-linux.musl
             suffix: linux_amd64
           - runner: ubuntu-24.04-arm
-            package: packages.aarch64-linux.musl.cli.oyster-cvm.uncompressed
+            system: aarch64-linux.musl
             suffix: linux_arm64
           - runner: macos-latest
-            package: packages.aarch64-darwin.default.cli.oyster-cvm.uncompressed
+            system: aarch64-darwin.default
             suffix: darwin_arm64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -61,29 +64,30 @@ jobs:
 
       - name: Build
         env:
-          PACKAGE: ${{ matrix.package }}
+          PACKAGE: packages.${{ matrix.system }}.cli.${{ needs.check.outputs.cli }}.uncompressed
         run: nix build --print-build-logs ".#$PACKAGE"
 
       - name: Check the version and name the binary
         env:
+          CLI: ${{ needs.check.outputs.cli }}
           VERSION: ${{ needs.check.outputs.version }}
           SUFFIX: ${{ matrix.suffix }}
         run: |
-          out="$(./result/bin/oyster-cvm --version)"
+          out="$("./result/bin/$CLI" --version)"
           echo "$out"
-          if [ "$out" != "oyster-cvm $VERSION" ]; then
-            echo "::error::the binary reports '$out', expected 'oyster-cvm $VERSION'"
+          if [ "$out" != "$CLI $VERSION" ]; then
+            echo "::error::the binary reports '$out', expected '$CLI $VERSION'"
             exit 1
           fi
           mkdir dist
-          name="oyster-cvm_v${VERSION}_${SUFFIX}"
-          cp result/bin/oyster-cvm "dist/$name"
+          name="${CLI}_v${VERSION}_${SUFFIX}"
+          cp "result/bin/$CLI" "dist/$name"
           (cd dist && shasum -a 256 "$name" > "$name.sha256")
           cat "dist/$name.sha256"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: oyster-cvm-${{ matrix.suffix }}
+          name: ${{ needs.check.outputs.cli }}-${{ matrix.suffix }}
           path: dist/
           if-no-files-found: error
 
@@ -95,13 +99,14 @@ jobs:
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          pattern: oyster-cvm-*
+          pattern: ${{ needs.check.outputs.cli }}-*
           path: dist
           merge-multiple: true
 
       - name: Attach the binaries to the release
         env:
           TAG: ${{ inputs.tag }}
+          CLI: ${{ needs.check.outputs.cli }}
           VERSION: ${{ needs.check.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -113,6 +118,6 @@ jobs:
             gh release upload "$TAG" ./* --clobber -R "$GITHUB_REPOSITORY"
           else
             gh release create "$TAG" ./* -R "$GITHUB_REPOSITORY" \
-              --title "oyster-cvm v$VERSION" \
-              --notes "oyster-cvm v$VERSION binaries for Linux (x86_64, arm64) and macOS (Apple silicon). Checksums are in SHA256SUMS."
+              --title "$CLI v$VERSION" \
+              --notes "$CLI v$VERSION binaries for Linux (x86_64, arm64) and macOS (Apple silicon). Checksums are in SHA256SUMS."
           fi
