@@ -58,6 +58,7 @@ pub async fn stream_logs(args: LogArgs) -> Result<()> {
     // An HTTP chunk can hold several events, part of one, or end in the middle of a character.
     // Collect the bytes and take complete events out of them.
     let mut parser = SseParser::default();
+    let mut printed = 0usize;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Failed to read log stream")?;
         for log in parser.push(&chunk) {
@@ -66,7 +67,14 @@ pub async fn stream_logs(args: LogArgs) -> Result<()> {
             }
 
             println!("{}", format_log_line(&log, with_log_id).trim_end());
+            printed += 1;
         }
+    }
+
+    if printed == 0 && !quiet {
+        info!(
+            "The log stream ended without any logs. Logs are only streamed from enclaves deployed with --debug"
+        );
     }
 
     Ok(())
