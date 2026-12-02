@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs,
-    path::{Component, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use alloy::primitives::Address;
@@ -123,7 +123,18 @@ impl InitParamsArgs {
                     bail!("invalid path")
                 }
 
+                // the enclave only accepts params that are not attested under unattested/
+                // so they cannot stand in for files it reads, catch it before deploying
                 if !should_attest {
+                    let mut components = Path::new(param_components[0]).components();
+                    if components.next() != Some(Component::Normal("unattested".as_ref()))
+                        || components.next().is_none()
+                    {
+                        bail!(
+                            "init param {} is not attested, such params have to be under unattested/",
+                            param_components[0]
+                        )
+                    }
                     return Ok(None);
                 }
 
@@ -448,7 +459,7 @@ mod tests {
 
     #[test]
     fn unencrypted_params_do_not_need_the_kms() {
-        let encoded = args(vec!["a.txt:1:0:utf8:hello", "b.txt:0:0:utf8:world"])
+        let encoded = args(vec!["a.txt:1:0:utf8:hello", "unattested/b.txt:0:0:utf8:world"])
             .load("blue".into(), Platform::ARM64, false)
             .unwrap()
             .unwrap();
@@ -461,6 +472,29 @@ mod tests {
             BASE64_STANDARD.encode("hello")
         );
         assert_eq!(json["params"][1]["should_attest"], false);
+    }
+
+    #[test]
+    fn unattested_params_have_to_be_under_unattested() {
+        for param in [
+            "b.txt:0:0:utf8:world",
+            ".env:0:0:utf8:A=1",
+            "unattested:0:0:utf8:x",
+            "unattestedx/a:0:0:utf8:x",
+        ] {
+            let err = args(vec![param])
+                .load("blue".into(), Platform::ARM64, false)
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("have to be under unattested/"),
+                "{param}: {err:#}"
+            );
+        }
+        assert!(
+            args(vec!["unattested/app/b.txt:0:0:utf8:world"])
+                .load("blue".into(), Platform::ARM64, false)
+                .is_ok()
+        );
     }
 
     #[test]
