@@ -14,7 +14,9 @@ use tokio::sync::mpsc::{self, Sender};
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio::time::{Duration, Instant};
-use tracing::{error, info, info_span, Instrument};
+use tracing::{error, info, info_span, warn, Instrument};
+
+use crate::terms::{JobTermsState, JobTermsStatus, TermsDecision, TermsGate};
 
 // IMPORTANT: do not import SystemTime, use a SystemContext
 
@@ -264,6 +266,7 @@ pub async fn run(
     // without job_id.id set
     job_id: JobId,
     job_registry: JobRegistry,
+    terms: Option<Arc<dyn TermsGate>>,
 ) {
     let mut backoff = 1;
 
@@ -385,6 +388,7 @@ pub async fn run(
                                 extra_decimals,
                                 job_registry.clone(),
                                 caught_up_rx.clone(),
+                                terms.clone(),
                             )
                             .instrument(info_span!(parent: None, "job", ?event.job_id)),
                         );
@@ -456,6 +460,7 @@ async fn job_manager(
     job_registry: JobRegistry,
     // false while stored events are still being replayed, see run()
     mut caught_up: watch::Receiver<bool>,
+    terms: Option<Arc<dyn TermsGate>>,
 ) -> JobResult {
     // set if the other end goes away, nothing would ever signal us in that case
     let mut reader_gone = false;
@@ -466,6 +471,10 @@ async fn job_manager(
         aws_delay_duration,
         allowed_regions,
     );
+    state.terms = terms.clone();
+
+    // acceptances and terms file reloads
+    let mut terms_changes = terms.as_ref().map(|t| t.changes());
 
     // usually tracks the result of the last log processed
     let mut job_result = JobResult::Success;
@@ -493,6 +502,14 @@ async fn job_manager(
         let aws_delay_timeout = state
             .infra_change_time
             .saturating_duration_since(Instant::now());
+
+        // time till the next terms version takes effect
+        let terms_timeout = state.terms_change_duration();
+        let terms_checks = !replaying && job_result == JobResult::Success && state.owner.is_some();
+        let terms_timer = terms_checks && terms_timeout.is_some();
+        let terms_timeout = terms_timeout.unwrap_or_default();
+        let terms_watch = terms_checks && terms_changes.is_some();
+        let heartbeat = !replaying && !state.infra_change_scheduled && state.terms_hold.is_none();
 
         // NOTE: some stuff like cargo fmt does not work inside this macro
         // extract as much stuff as possible outside it
@@ -561,18 +578,41 @@ async fn job_manager(
             // should only happen if scheduled
             () = sleep(aws_delay_timeout), if !replaying && state.infra_change_scheduled => {
                 let res = state.change_infra(&mut infra_provider).await;
-                if res && !state.infra_state {
+                // a job stopped for terms keeps its manager, it is relaunched once accepted
+                if res && !state.infra_state && (job_result != JobResult::Success || state.terms_hold.is_none()) {
                     // successful termination, exit
                     break 'event;
                 }
             }
 
+            // a new terms version takes effect
+            () = sleep(terms_timeout), if terms_timer => {
+                state.terms_due = None;
+                state.terms_check(false);
+            }
+
+            // acceptance stored or terms reloaded
+            res = async { terms_changes.as_mut().unwrap().changed().await }, if terms_watch => {
+                if res.is_err() {
+                    terms_changes = None;
+                } else {
+                    // the versions may have changed, wait for the next one from now
+                    state.terms_due = None;
+                    state.terms_check(false);
+                }
+            }
+
             // running instance heartbeat check
             // should only happen if infra change is not scheduled
-            () = sleep(Duration::from_secs(5)), if !replaying && !state.infra_change_scheduled => {
+            // and not while the job is stopped for terms
+            () = sleep(Duration::from_secs(5)), if heartbeat => {
                 state.heartbeat_check(&mut infra_provider).await;
             }
         }
+    }
+
+    if let Some(terms) = &terms {
+        terms.report(&job_id.id, None);
     }
 
     if job_result == JobResult::Done || job_result == JobResult::Failed {
@@ -710,6 +750,25 @@ struct JobState<'a> {
     infra_change_time: Instant,
     // whether to schedule change
     infra_change_scheduled: bool,
+
+    // operator terms, None when not configured
+    terms: Option<Arc<dyn TermsGate>>,
+    // set by the open event, lowercase
+    owner: Option<String>,
+    opened_at: u64,
+    // terms sha256 from the metadata at open time
+    metadata_terms: Option<String>,
+    // set while the job is held back for terms, no instance runs then
+    terms_hold: Option<TermsHold>,
+    // the effective time of the version this job waits for, kept until it has been judged so
+    // that a wake-up for another reason around that second cannot skip it
+    terms_due: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TermsHold {
+    Refused,
+    Stopped { at: u64 },
 }
 
 impl<'a> JobState<'a> {
@@ -744,6 +803,111 @@ impl<'a> JobState<'a> {
             infra_state: false,
             infra_change_time: Instant::now(),
             infra_change_scheduled: false,
+            terms: None,
+            owner: None,
+            opened_at: 0,
+            metadata_terms: None,
+            terms_hold: None,
+            terms_due: None,
+        }
+    }
+
+    // time till the version this job waits for takes effect, zero once it is due
+    fn terms_change_duration(&mut self) -> Option<Duration> {
+        let terms = self.terms.as_ref()?;
+        let now = self.context.now_timestamp().as_secs();
+        if self.terms_due.is_none() {
+            self.terms_due = terms.next_change_after(now);
+        }
+        let at = self.terms_due?;
+        Some(Duration::from_secs(at.saturating_sub(now)))
+    }
+
+    // judge the job against the operator terms and hold it back or let it go
+    // returns whether the job may run
+    // opening is set while processing the open event, the caller schedules the launch then
+    fn terms_check(&mut self, opening: bool) -> bool {
+        let (Some(terms), Some(owner)) = (self.terms.clone(), self.owner.clone()) else {
+            return true;
+        };
+        let now = self.context.now_timestamp().as_secs();
+        let decision = terms.decide(&owner, self.opened_at, self.metadata_terms.as_deref(), now);
+
+        let (allowed, status) = match decision {
+            TermsDecision::Allow { required, warning } => {
+                if opening {
+                    if let Some(warning) = warning {
+                        warn!(
+                            id = self.job_id.id,
+                            owner, warning, "Terms not enforced for this job"
+                        );
+                    }
+                }
+                if self.terms_hold.take().is_some() {
+                    info!(id = self.job_id.id, "Terms accepted, relaunching");
+                    self.schedule_launch(0);
+                }
+                (
+                    true,
+                    JobTermsStatus {
+                        state: JobTermsState::Ok,
+                        required,
+                        stopped_at: None,
+                    },
+                )
+            }
+            TermsDecision::Refuse { required, reason } => {
+                if self.terms_hold.is_none() {
+                    info!(id = self.job_id.id, owner, reason, "Job refused for terms");
+                    self.hold_for_terms(TermsHold::Refused);
+                }
+                (
+                    false,
+                    JobTermsStatus {
+                        state: JobTermsState::RefusedTerms,
+                        required,
+                        stopped_at: None,
+                    },
+                )
+            }
+            TermsDecision::Stop { required, since } => {
+                let at = match self.terms_hold {
+                    Some(TermsHold::Stopped { at }) => at,
+                    // on restarts, the time the version took effect for the job
+                    _ if opening => since,
+                    _ => now,
+                };
+                if !matches!(self.terms_hold, Some(TermsHold::Stopped { .. })) {
+                    info!(
+                        id = self.job_id.id,
+                        owner,
+                        version = required.version,
+                        "Owner has not accepted the terms in effect, stopping"
+                    );
+                    self.hold_for_terms(TermsHold::Stopped { at });
+                }
+                (
+                    false,
+                    JobTermsStatus {
+                        state: JobTermsState::StoppedTerms,
+                        required: Some(required),
+                        stopped_at: Some(at),
+                    },
+                )
+            }
+        };
+
+        terms.report(&self.job_id.id, Some(status));
+        allowed
+    }
+
+    // stop the instance, if any, without ending the job
+    fn hold_for_terms(&mut self, hold: TermsHold) {
+        let had_hold = self.terms_hold.is_some();
+        self.terms_hold = Some(hold);
+        if !had_hold {
+            // also covers instances left running from before a restart
+            self.schedule_termination(0);
         }
     }
 
@@ -792,6 +956,10 @@ impl<'a> JobState<'a> {
     }
 
     fn schedule_launch(&mut self, delay: u64) {
+        if self.terms_hold.is_some() {
+            info!("Job held for terms, not launching");
+            return;
+        }
         self.infra_change_scheduled = true;
         self.infra_change_time = Instant::now()
             .checked_add(Duration::from_secs(delay))
@@ -921,6 +1089,9 @@ impl<'a> JobState<'a> {
                     return JobResult::Failed;
                 }
 
+                self.owner = Some(event.owner.to_lowercase());
+                self.opened_at = event.timestamp.max(0) as u64;
+
                 // blacklist whitelist check
                 let allowed =
                     whitelist_blacklist_check(event.owner, address_whitelist, address_blacklist);
@@ -962,7 +1133,10 @@ impl<'a> JobState<'a> {
                 if self.rate >= self.min_rate {
                     self.bandwidth =
                         compute_bandwidth(self.rate, self.min_rate, &self.region, gb_rates);
-                    self.schedule_launch(self.launch_delay);
+                    // operator terms, a held job stays open but is not launched
+                    if self.terms_check(true) {
+                        self.schedule_launch(self.launch_delay);
+                    }
                     JobResult::Success
                 } else {
                     JobResult::Done
@@ -1221,6 +1395,11 @@ impl<'a> JobState<'a> {
         };
         self.init_params = init_params.into_boxed_slice();
 
+        // the terms accepted at open time, later updates do not change them
+        if !update {
+            self.metadata_terms = metadata_json["terms"].as_str().map(str::to_lowercase);
+        }
+
         Ok(())
     }
 }
@@ -1395,6 +1574,25 @@ mod tests {
         job_manager_params: JobManagerParams,
         test_results: TestResults,
     ) {
+        run_test_with_terms(
+            start_time,
+            logs,
+            replayed,
+            job_manager_params,
+            test_results,
+            None,
+        )
+        .await;
+    }
+
+    async fn run_test_with_terms(
+        start_time: Instant,
+        logs: Vec<(u64, Action)>,
+        replayed: usize,
+        job_manager_params: JobManagerParams,
+        test_results: TestResults,
+        terms: Option<Arc<dyn crate::terms::TermsGate>>,
+    ) {
         let context = TestSystemContext { start: start_time };
 
         let job_num = B256::from_hex(&job_manager_params.job_id.id).unwrap();
@@ -1441,6 +1639,7 @@ mod tests {
             12,
             job_registry,
             caught_up_rx,
+            terms,
         )
         .await;
 
@@ -1946,7 +2145,10 @@ mod tests {
         // metadata fails to parse, the job is left with the default region
         // which this operator does not run
         let logs = vec![
-            (0, Action::Open("not json".to_string(), 31000000000000u64, 31000u64, 0)),
+            (
+                0,
+                Action::Open("not json".to_string(), 31000000000000u64, 31000u64, 0),
+            ),
             (505, Action::Close),
         ];
 
@@ -2112,14 +2314,27 @@ mod tests {
         let min_rate = U256::from(29997916666666u64);
 
         assert_eq!(
-            market::compute_bandwidth(U256::from(31000000000000u64), min_rate, "ap-south-1", &gb_rates),
+            market::compute_bandwidth(
+                U256::from(31000000000000u64),
+                min_rate,
+                "ap-south-1",
+                &gb_rates
+            ),
             76
         );
         // exactly the min rate
-        assert_eq!(market::compute_bandwidth(min_rate, min_rate, "ap-south-1", &gb_rates), 0);
+        assert_eq!(
+            market::compute_bandwidth(min_rate, min_rate, "ap-south-1", &gb_rates),
+            0
+        );
         // region without a bandwidth rate
         assert_eq!(
-            market::compute_bandwidth(U256::from(31000000000000u64), min_rate, "us-east-1", &gb_rates),
+            market::compute_bandwidth(
+                U256::from(31000000000000u64),
+                min_rate,
+                "us-east-1",
+                &gb_rates
+            ),
             0
         );
         // zero bandwidth rate in the rates file
@@ -2167,7 +2382,9 @@ mod tests {
             assert!(market::validate_image_url(url).is_err(), "{url}");
         }
 
-        assert!(market::validate_image_url(&format!("https://e.com/{}", "a".repeat(2048))).is_err());
+        assert!(
+            market::validate_image_url(&format!("https://e.com/{}", "a".repeat(2048))).is_err()
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3486,5 +3703,445 @@ mod tests {
         };
 
         run_test(start_time, logs, job_manager_params, test_results).await;
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // operator terms
+    // ---------------------------------------------------------------------------------------
+
+    mod terms {
+        use std::sync::{Arc, Mutex};
+
+        use tokio::time::{sleep, Duration, Instant};
+
+        use super::{run_test_with_terms, JobManagerParams, TestResults};
+        use crate::market::{self, JobResult};
+        use crate::terms::tests::version;
+        use crate::terms::{
+            JobTermsState, JobTermsStatus, MemStore, Terms, TermsGate, TermsVersion,
+        };
+        use crate::test::{
+            self, compute_address_word, compute_instance_id, Action, TestAwsOutcome,
+        };
+
+        fn owner() -> String {
+            compute_address_word("owner")
+        }
+
+        fn job() -> String {
+            format!("0x{:064x}", 1)
+        }
+
+        fn params() -> JobManagerParams {
+            JobManagerParams {
+                job_id: market::JobId {
+                    id: job(),
+                    operator: "abc".into(),
+                    contract: "xyz".into(),
+                    chain: "123".into(),
+                },
+                allowed_regions: vec!["ap-south-1".to_owned()],
+                address_whitelist: vec![],
+                address_blacklist: vec![],
+            }
+        }
+
+        // funded for a long time
+        fn open(terms: Option<&str>, timestamp: i64) -> Action {
+            let terms = terms
+                .map(|t| format!(",\"terms\":\"{t}\""))
+                .unwrap_or_default();
+            Action::Open(
+                format!("{{\"region\":\"ap-south-1\",\"url\":\"https://example.com/enclave.eif\",\"instance\":\"c6a.xlarge\",\"memory\":4096,\"vcpu\":2{terms}}}"),
+                31000000000000u64,
+                31000000000u64,
+                timestamp,
+            )
+        }
+
+        fn spin_up(start: Instant, at: u64, counter: u64) -> TestAwsOutcome {
+            TestAwsOutcome::SpinUp(test::SpinUpOutcome {
+                time: start + Duration::from_secs(at),
+                job: job(),
+                instance_type: "c6a.xlarge".into(),
+                family: "salmon".into(),
+                region: "ap-south-1".into(),
+                req_mem: 4096,
+                req_vcpu: 2,
+                bandwidth: 76,
+                image_url: "https://example.com/enclave.eif".into(),
+                debug: false,
+                init_params: [].into(),
+                contract_address: "xyz".into(),
+                chain_id: "123".into(),
+                instance_id: compute_instance_id(counter),
+            })
+        }
+
+        fn spin_down(start: Instant, at: u64) -> TestAwsOutcome {
+            TestAwsOutcome::SpinDown(test::SpinDownOutcome {
+                time: start + Duration::from_secs(at),
+                job: job(),
+                region: "ap-south-1".into(),
+            })
+        }
+
+        fn v1() -> TermsVersion {
+            version("1", 1, 0)
+        }
+
+        fn v2() -> TermsVersion {
+            version("2", 2, 1000)
+        }
+
+        async fn new_terms(required_from: Option<u64>) -> Arc<Terms> {
+            Arc::new(
+                Terms::new(
+                    None,
+                    vec![v1(), v2()],
+                    required_from,
+                    42161,
+                    crate::terms::tests::PROVIDER,
+                    Box::new(MemStore::default()),
+                    None,
+                )
+                .await
+                .unwrap(),
+            )
+        }
+
+        // record the job status at the given moments
+        fn probe(
+            terms: &Arc<Terms>,
+            start: Instant,
+            at: Vec<u64>,
+        ) -> Arc<Mutex<Vec<Option<JobTermsStatus>>>> {
+            let seen = Arc::new(Mutex::new(vec![]));
+            let (terms, seen2) = (terms.clone(), seen.clone());
+            tokio::spawn(async move {
+                for moment in at {
+                    sleep(start + Duration::from_secs(moment) - Instant::now()).await;
+                    seen2.lock().unwrap().push(terms.job_status(&job()));
+                }
+            });
+            seen
+        }
+
+        fn status_state(s: &Option<JobTermsStatus>) -> Option<JobTermsState> {
+            s.as_ref().map(|s| s.state)
+        }
+
+        async fn run(
+            start: Instant,
+            logs: Vec<(u64, Action)>,
+            replayed: usize,
+            res: JobResult,
+            outcomes: Vec<TestAwsOutcome>,
+            terms: &Arc<Terms>,
+        ) {
+            run_test_with_terms(
+                start,
+                logs,
+                replayed,
+                params(),
+                TestResults { res, outcomes },
+                Some(terms.clone() as Arc<dyn TermsGate>),
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_opened_before_cutoff_exempt() {
+            let start = Instant::now();
+            let terms = new_terms(Some(10)).await;
+            let seen = probe(&terms, start, vec![200, 1200]);
+            run(
+                start,
+                vec![(0, open(None, 0)), (1500, Action::Close)],
+                0,
+                JobResult::Done,
+                // not stopped when v2 takes effect either
+                vec![spin_up(start, 300, 0), spin_down(start, 1500)],
+                &terms,
+            )
+            .await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(status_state(&seen[0]), Some(JobTermsState::Ok));
+            assert_eq!(status_state(&seen[1]), Some(JobTermsState::Ok));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_not_required_only_logged() {
+            let start = Instant::now();
+            let terms = new_terms(None).await;
+            run(
+                start,
+                vec![(0, open(Some("0x1234"), 0)), (1500, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![spin_up(start, 300, 0), spin_down(start, 1500)],
+                &terms,
+            )
+            .await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_missing_hash_refused() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            let seen = probe(&terms, start, vec![200]);
+            run(
+                start,
+                vec![(0, open(None, 0)), (400, Action::Close)],
+                0,
+                JobResult::Done,
+                // never launched, the stop at open covers instances from before a restart
+                vec![spin_down(start, 0), spin_down(start, 400)],
+                &terms,
+            )
+            .await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen[0],
+                Some(JobTermsStatus {
+                    state: JobTermsState::RefusedTerms,
+                    required: Some(v1().terms_ref()),
+                    stopped_at: None,
+                })
+            );
+            // gone once the job manager exits
+            assert_eq!(terms.job_status(&job()), None);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_wrong_hash_refused() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            let wrong = format!("0x{}", "ee".repeat(32));
+            let seen = probe(&terms, start, vec![200]);
+            run(
+                start,
+                vec![(0, open(Some(&wrong), 0)), (400, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![spin_down(start, 0), spin_down(start, 400)],
+                &terms,
+            )
+            .await;
+            assert_eq!(
+                status_state(&seen.lock().unwrap()[0]),
+                Some(JobTermsState::RefusedTerms)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_accepted_launches() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            let seen = probe(&terms, start, vec![350]);
+            run(
+                start,
+                vec![(0, open(Some(&v1().sha256), 0)), (400, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![spin_up(start, 300, 0), spin_down(start, 400)],
+                &terms,
+            )
+            .await;
+            assert_eq!(
+                status_state(&seen.lock().unwrap()[0]),
+                Some(JobTermsState::Ok)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_unaccepted_launches_once_accepted() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            let seen = probe(&terms, start, vec![200]);
+            let t = terms.clone();
+            tokio::spawn(async move {
+                sleep(start + Duration::from_secs(500) - Instant::now()).await;
+                t.add_acceptance(&owner(), &v1(), 500);
+            });
+            run(
+                start,
+                vec![(0, open(Some(&v1().sha256), 0)), (800, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![
+                    spin_down(start, 0),
+                    spin_up(start, 500, 0),
+                    spin_down(start, 800),
+                ],
+                &terms,
+            )
+            .await;
+            assert_eq!(
+                status_state(&seen.lock().unwrap()[0]),
+                Some(JobTermsState::RefusedTerms)
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_new_version_stops_and_acceptance_relaunches() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            let seen = probe(&terms, start, vec![1100, 1300]);
+            let t = terms.clone();
+            tokio::spawn(async move {
+                sleep(start + Duration::from_secs(1200) - Instant::now()).await;
+                t.add_acceptance(&owner(), &v2(), 1200);
+            });
+            run(
+                start,
+                vec![(0, open(Some(&v1().sha256), 0)), (1500, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![
+                    spin_up(start, 300, 0),
+                    // v2 takes effect, the job stays open
+                    spin_down(start, 1000),
+                    // fresh instance after acceptance
+                    spin_up(start, 1200, 1),
+                    spin_down(start, 1500),
+                ],
+                &terms,
+            )
+            .await;
+            let seen = seen.lock().unwrap();
+            assert_eq!(
+                seen[0],
+                Some(JobTermsStatus {
+                    state: JobTermsState::StoppedTerms,
+                    required: Some(v2().terms_ref()),
+                    stopped_at: Some(1000),
+                })
+            );
+            assert_eq!(status_state(&seen[1]), Some(JobTermsState::Ok));
+        }
+
+        // a wake-up for another reason just after the new version took effect, but before the
+        // terms timer fired, must not drop the pending check
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_due_version_is_kept_until_judged() {
+            let start = Instant::now();
+            let context = super::TestSystemContext { start };
+            let regions = vec!["ap-south-1".to_owned()];
+            let mut state = market::JobState::new(
+                &context,
+                market::JobId {
+                    id: "0x01".into(),
+                    operator: "abc".into(),
+                    contract: "xyz".into(),
+                    chain: "123".into(),
+                },
+                300,
+                &regions,
+            );
+            let gate: Arc<dyn market::TermsGate> = new_terms(Some(0)).await;
+            state.terms = Some(gate);
+
+            tokio::time::advance(Duration::from_millis(500_400)).await;
+            assert_eq!(
+                state.terms_change_duration(),
+                Some(Duration::from_secs(500))
+            );
+
+            // v2 took effect at 1000, the job wakes at 1000.2 before its timer
+            tokio::time::advance(Duration::from_millis(499_800)).await;
+            assert_eq!(state.terms_change_duration(), Some(Duration::ZERO));
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_new_version_accepted_early_keeps_running() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            terms.add_acceptance(&owner(), &v2(), 0);
+            run(
+                start,
+                vec![(0, open(Some(&v1().sha256), 0)), (1500, Action::Close)],
+                0,
+                JobResult::Done,
+                vec![spin_up(start, 300, 0), spin_down(start, 1500)],
+                &terms,
+            )
+            .await;
+        }
+
+        // restart long after v2 took effect, the owner accepted both versions
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_restart_does_not_restop() {
+            let start = Instant::now();
+            tokio::time::advance(Duration::from_secs(5000)).await;
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            terms.add_acceptance(&owner(), &v2(), 1100);
+            run(
+                start,
+                vec![(5000, open(Some(&v1().sha256), 0)), (5400, Action::Close)],
+                1,
+                JobResult::Done,
+                vec![spin_up(start, 5300, 0), spin_down(start, 5400)],
+                &terms,
+            )
+            .await;
+        }
+
+        // restart long after v2 took effect, the owner only accepted v1
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_restart_keeps_stopped() {
+            let start = Instant::now();
+            tokio::time::advance(Duration::from_secs(5000)).await;
+            let terms = new_terms(Some(0)).await;
+            terms.add_acceptance(&owner(), &v1(), 0);
+            let seen = probe(&terms, start, vec![5100]);
+            run(
+                start,
+                vec![(5000, open(Some(&v1().sha256), 0)), (5400, Action::Close)],
+                1,
+                JobResult::Done,
+                vec![spin_down(start, 5000), spin_down(start, 5400)],
+                &terms,
+            )
+            .await;
+            assert_eq!(
+                seen.lock().unwrap()[0],
+                Some(JobTermsStatus {
+                    state: JobTermsState::StoppedTerms,
+                    required: Some(v2().terms_ref()),
+                    stopped_at: Some(1000),
+                })
+            );
+        }
+
+        // a held job still ends when it runs out of funds
+        #[tokio::test(start_paused = true)]
+        async fn test_terms_held_job_insolvency() {
+            let start = Instant::now();
+            let terms = new_terms(Some(0)).await;
+            run(
+                start,
+                vec![(
+                    0,
+                    Action::Open(
+                        format!("{{\"region\":\"ap-south-1\",\"url\":\"https://example.com/enclave.eif\",\"instance\":\"c6a.xlarge\",\"memory\":4096,\"vcpu\":2,\"terms\":\"{}\"}}", v1().sha256),
+                        31000000000000u64,
+                        31000u64,
+                        0,
+                    ),
+                )],
+                0,
+                JobResult::Done,
+                vec![spin_down(start, 0), spin_down(start, 700)],
+                &terms,
+            )
+            .await;
+        }
     }
 }
