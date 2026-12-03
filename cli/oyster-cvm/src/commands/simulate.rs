@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_yaml::Value;
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Component, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -361,10 +361,12 @@ pub async fn simulate(args: SimulateArgs) -> Result<()> {
             "run",
             "--privileged",
             "--rm",
-            "-it",
+            "-i",
             "--name",
             &args.job_name,
         ])
+        // a terminal for the container only when there is one, docker refuses -t without it
+        .args(std::io::stdin().is_terminal().then_some("-t"))
         .args(&port_args)
         .args(&*mount_args.lock().unwrap())
         .args(&config_args)
