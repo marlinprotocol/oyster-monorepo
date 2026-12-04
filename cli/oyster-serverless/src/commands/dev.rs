@@ -17,9 +17,48 @@ pub struct DevArgs {
     #[clap(short, long)]
     input_file: Option<String>,
 
-    /// Docker image that runs workerd. Build your own from cli/oyster-serverless/workerd-docker-setup
-    #[clap(long, default_value = "sagarparker/serverless_workerd")]
-    image: String,
+    /// Docker image that runs workerd. By default the image is built locally
+    /// from the Dockerfile in cli/oyster-serverless/workerd-docker-setup
+    #[clap(long)]
+    image: Option<String>,
+}
+
+/// Local tag of the image built from workerd-docker-setup. The suffix is the
+/// start of the workerd binary's SHA-256, so a new binary gets a new tag.
+const DEV_IMAGE: &str = "oyster-serverless-workerd:a08897ce";
+const DEV_DOCKERFILE: &str = include_str!("../../workerd-docker-setup/Dockerfile");
+const DEV_CONFIG: &str = include_str!("../../workerd-docker-setup/config.capnp");
+
+/// Builds the default dev image from the embedded Dockerfile, unless Docker
+/// already has it.
+fn ensure_dev_image() -> Result<()> {
+    let exists = Command::new("docker")
+        .args(["image", "inspect", DEV_IMAGE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Failed to run docker")?
+        .success();
+    if exists {
+        return Ok(());
+    }
+
+    info!("Building the workerd image {} (first run only)", DEV_IMAGE);
+    let dir = std::env::temp_dir().join(format!("oyster-serverless-dev-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).context("Failed to create a build directory")?;
+    std::fs::write(dir.join("Dockerfile"), DEV_DOCKERFILE)?;
+    std::fs::write(dir.join("config.capnp"), DEV_CONFIG)?;
+
+    let status = Command::new("docker")
+        .args(["build", "--platform", "linux/amd64", "-t", DEV_IMAGE])
+        .arg(&dir)
+        .status()
+        .context("Failed to run docker build");
+    let _ = std::fs::remove_dir_all(&dir);
+    if !status?.success() {
+        anyhow::bail!("Failed to build the workerd image");
+    }
+    Ok(())
 }
 
 fn cleanup_container(container_id: &str) {
@@ -98,6 +137,14 @@ pub async fn run_dev(args: DevArgs) -> Result<()> {
     // Find a free port
     let port = pick_unused_port().context("No free ports available")?;
 
+    let image = match &args.image {
+        Some(image) => image.clone(),
+        None => {
+            ensure_dev_image()?;
+            DEV_IMAGE.to_string()
+        }
+    };
+
     info!("Starting development server on port : {}", port);
 
     let docker_process = Command::new("docker")
@@ -109,7 +156,7 @@ pub async fn run_dev(args: DevArgs) -> Result<()> {
         .arg(format!("{}:8080", port))
         .arg("-v")
         .arg(format!("{}:/app/worker.js", worker_abs_path.display()))
-        .arg(&args.image)
+        .arg(&image)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit()) // Show pull progress on stderr
         .spawn()
