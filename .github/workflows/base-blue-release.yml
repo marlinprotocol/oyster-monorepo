@@ -1,0 +1,124 @@
+# Builds the blue base enclave images for a release tag and attaches them to a GitHub Release.
+# Run it by hand from the Actions tab with a tag such as base-blue-v4.0.0.
+name: base-blue release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag, base-blue-vX.Y.Z (it must already exist)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Check the tag
+        id: version
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! [[ "$TAG" =~ ^base-blue-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            echo "::error::tag must look like base-blue-v4.0.0, got $TAG"
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null; then
+            echo "::error::tag $TAG does not exist"
+            exit 1
+          fi
+          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            package: packages.x86_64-linux.musl.enclaves.blue.default
+            suffix: linux_amd64
+          - runner: ubuntu-24.04-arm
+            package: packages.aarch64-linux.musl.enclaves.blue.default
+            suffix: linux_arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+
+      - uses: cachix/install-nix-action@17fe5fb4a23ad6cbbe47d6b3f359611ad276644c # v31.4.0
+
+      - name: Build
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: nix build --print-build-logs --accept-flake-config ".#$PACKAGE"
+
+      - name: Name the image and its measurements
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+          SUFFIX: ${{ matrix.suffix }}
+        run: |
+          mkdir dist
+          name="base-blue_v${VERSION}_${SUFFIX}"
+          cp result/image.eif "dist/$name.eif"
+          cp result/pcr.json "dist/$name.pcr.json"
+          cat "dist/$name.pcr.json"
+          (cd dist && shasum -a 256 "$name.eif" "$name.pcr.json" > "$name.sha256")
+          cat "dist/$name.sha256"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: base-blue-${{ matrix.suffix }}
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: base-blue-*
+          path: dist
+          merge-multiple: true
+
+      - name: Attach the images to the release
+        env:
+          TAG: ${{ inputs.tag }}
+          VERSION: ${{ needs.check.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          cat ./*.sha256 > SHA256SUMS
+          rm ./*.sha256
+          cat SHA256SUMS
+          {
+            echo "Blue base enclave images v$VERSION for x86_64 (amd64) and arm64. Checksums are in SHA256SUMS."
+            echo
+            echo "Rebuild with \`nix build .#default.enclaves.blue.default\` at this tag to check the measurements."
+            for f in ./*.pcr.json; do
+              echo
+              echo "**${f#./}**"
+              echo '```json'
+              cat "$f"
+              echo
+              echo '```'
+            done
+          } > notes.md
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./*.eif ./*.pcr.json SHA256SUMS --clobber -R "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" ./*.eif ./*.pcr.json SHA256SUMS -R "$GITHUB_REPOSITORY" \
+              --title "base-blue v$VERSION" \
+              --notes-file notes.md
+          fi
