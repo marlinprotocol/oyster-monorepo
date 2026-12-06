@@ -28,7 +28,7 @@ pub struct BuildArgs {
     #[arg(
             short = 'r',
             long,
-            default_value = "oyster-cvm-v5.1.0" // the release tag with this version's docker-enclave SDK
+            default_value = "oyster-cvm-v5.2.0" // the release tag with this version's docker-enclave SDK
         )]
     commit_ref: String,
 }

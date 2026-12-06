@@ -74,6 +74,16 @@ impl PcrArgs {
         if let Some(ref name) = self.pcr_preset.or(default_preset) {
             info!(name, "PCR preset");
             return match name.as_str() {
+                "base/blue/v4.0.0/amd64" => Ok(Some((
+                    PCRS_BASE_BLUE_V4_0_0_AMD64.0.into(),
+                    PCRS_BASE_BLUE_V4_0_0_AMD64.1.into(),
+                    PCRS_BASE_BLUE_V4_0_0_AMD64.2.into(),
+                ))),
+                "base/blue/v4.0.0/arm64" => Ok(Some((
+                    PCRS_BASE_BLUE_V4_0_0_ARM64.0.into(),
+                    PCRS_BASE_BLUE_V4_0_0_ARM64.1.into(),
+                    PCRS_BASE_BLUE_V4_0_0_ARM64.2.into(),
+                ))),
                 "base/blue/v3.0.0/amd64" => Ok(Some((
                     PCRS_BASE_BLUE_V3_0_0_AMD64.0.into(),
                     PCRS_BASE_BLUE_V3_0_0_AMD64.1.into(),
@@ -152,14 +162,26 @@ pub fn preset_to_pcr_preset(preset: &str, arch: &Platform, debug: bool) -> Optio
 
     match preset {
         "blue" => match arch {
-            Platform::AMD64 => Some("base/blue/v3.0.0/amd64"),
-            Platform::ARM64 => Some("base/blue/v3.0.0/arm64"),
+            Platform::AMD64 => Some("base/blue/v4.0.0/amd64"),
+            Platform::ARM64 => Some("base/blue/v4.0.0/arm64"),
         },
         "debug" => Some("debug"),
         _ => None,
     }
     .map(str::to_owned)
 }
+
+pub static PCRS_BASE_BLUE_V4_0_0_AMD64: (&str, &str, &str) = (
+    "68295eb22403019d833e98f0bb04a2f75f024e8e425bb10ae5048901fb77d189a6fea9637a594735ce2a42c83f2f05d4",
+    "e628574452d9923d597f76fe3c6d1e3558ad46bea3edb2b657f02c5a06f79037a1d618830d42de6c0a63c317a665d465",
+    "a04d284d47fa19ed3a20ee2a1127f72408d7fa3c9282b2007fbd22ae38a46c453b80ee0ff38540c0085df5445ef20fc7",
+);
+
+pub static PCRS_BASE_BLUE_V4_0_0_ARM64: (&str, &str, &str) = (
+    "64d2a1b970a1363ca9d1a9643325038b0bafef1a63756e7d95256fb949535ec284c286e68cb6d1366a49f4bcd944320b",
+    "47d81118e5c4de19a6d3b4d70b86df73dbcf2835c77a8453703644b3ecd6801f99cb42b546525a0f8a994a42820efd3a",
+    "c3b75697c7fa8510574943be026f606089f69f976cdf13b35cdf43979d305d675b0bd54e8cfa8c4005d8e8c4566fdb72",
+);
 
 pub static PCRS_BASE_BLUE_V3_0_0_AMD64: (&str, &str, &str) = (
     "7d08525c48ff4b28d4539924f9944957cb30973be51a3bcefa2a284e504d91636d35be6d17fed21a520a755f115b0330",
@@ -247,5 +269,35 @@ mod tests {
             pcr2: None,
         };
         assert_eq!(no_json.pcr16_from_json().unwrap(), None);
+    }
+
+    #[test]
+    fn blue_preset_defaults_to_v4() {
+        let none = PcrArgs {
+            pcr_preset: None,
+            pcr_json: None,
+            pcr0: None,
+            pcr1: None,
+            pcr2: None,
+        };
+        for (arch, name, pcrs) in [
+            (
+                Platform::AMD64,
+                "base/blue/v4.0.0/amd64",
+                PCRS_BASE_BLUE_V4_0_0_AMD64,
+            ),
+            (
+                Platform::ARM64,
+                "base/blue/v4.0.0/arm64",
+                PCRS_BASE_BLUE_V4_0_0_ARM64,
+            ),
+        ] {
+            let preset = preset_to_pcr_preset("blue", &arch, false);
+            assert_eq!(preset.as_deref(), Some(name));
+            assert_eq!(
+                none.clone().load(preset).unwrap(),
+                Some((pcrs.0.into(), pcrs.1.into(), pcrs.2.into()))
+            );
+        }
     }
 }
