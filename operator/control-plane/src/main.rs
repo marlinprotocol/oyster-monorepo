@@ -1,5 +1,7 @@
 use std::fs;
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use alloy_primitives::hex::ToHexExt;
 use alloy_primitives::B256;
@@ -14,6 +16,7 @@ use tracing_subscriber::EnvFilter;
 use cp::aws;
 use cp::market;
 use cp::server;
+use cp::terms;
 
 #[derive(Parser)]
 #[clap(author, version, about, long_about = None)]
@@ -74,6 +77,27 @@ struct Cli {
     /// Metadata server port
     #[clap(long, value_parser, default_value = "8080")]
     port: u16,
+
+    /// Operator terms file, no terms are advertised or enforced without it
+    #[clap(long, value_parser)]
+    terms_file: Option<String>,
+
+    /// Unix time from which opened jobs must carry accepted terms,
+    /// missing terms are only logged without it
+    #[clap(long, value_parser)]
+    terms_required_from: Option<u64>,
+
+    /// RPC url used to check EIP-1271 signatures of contract wallets
+    #[clap(long, value_parser)]
+    rpc_url: Option<String>,
+
+    /// Chain id of the EIP-712 domain of terms signatures
+    #[clap(long, value_parser, default_value = "42161")]
+    terms_chain_id: u64,
+
+    /// DB url for the terms acceptances table, defaults to --db-url
+    #[clap(long, value_parser)]
+    terms_db_url: Option<String>,
 }
 
 async fn parse_file(filepath: String) -> Result<Vec<String>> {
@@ -148,6 +172,13 @@ async fn run() -> Result<()> {
     info!(?cli.address_blacklist);
     info!(?cli.address_whitelist);
     info!(?cli.port);
+    info!(?cli.terms_file);
+    info!(?cli.terms_required_from);
+    info!(?cli.rpc_url);
+    info!(?cli.terms_chain_id);
+    info!(terms_db_url = cli.terms_db_url.is_some());
+
+    terms::ensure_terms_args(&cli.terms_file, cli.terms_required_from)?;
 
     let regions: Vec<String> = cli.regions.split(',').map(|r| (r.into())).collect();
 
@@ -226,6 +257,43 @@ async fn run() -> Result<()> {
         .await
         .context("Failed to fetch chain state from the DB")?;
 
+    // operator terms, loaded before any job is judged
+    let terms = match &cli.terms_file {
+        Some(path) => {
+            let operator = terms::parse_address(&cli.provider)
+                .context("--provider must be a 0x address to use operator terms")?;
+            if chain != cli.terms_chain_id.to_string() {
+                tracing::warn!(
+                    chain,
+                    terms_chain_id = cli.terms_chain_id,
+                    "Terms chain id differs from the indexed chain"
+                );
+            }
+            let store = terms::PgStore::connect(cli.terms_db_url.as_deref().unwrap_or(&cli.db_url))
+                .await
+                .context("Failed to set up the terms acceptances table")?;
+            let terms = terms::Terms::from_file(
+                PathBuf::from(path),
+                cli.terms_required_from,
+                cli.terms_chain_id,
+                operator,
+                Box::new(store),
+                cli.rpc_url.clone().map(terms::HttpRpc::new),
+            )
+            .await
+            .context("Failed to load operator terms")?;
+            let terms = Arc::new(terms);
+            tokio::spawn(terms.clone().watch_file().instrument(info_span!("terms")));
+            Some(terms)
+        }
+        None => {
+            if cli.rpc_url.is_some() {
+                tracing::warn!("--rpc-url is only used with --terms-file");
+            }
+            None
+        }
+    };
+
     // Initialize job registry for terminated jobs
     let job_registry = market::JobRegistry::new(cli.db_url.clone()).await?;
 
@@ -250,6 +318,7 @@ async fn run() -> Result<()> {
             bandwidth_rates,
             SocketAddr::from(([0, 0, 0, 0], cli.port)),
             job_id.clone(),
+            terms.clone(),
         )
         .instrument(info_span!("server")),
     );
@@ -265,6 +334,7 @@ async fn run() -> Result<()> {
         extra_decimals,
         job_id,
         job_registry,
+        terms.map(|t| t as Arc<dyn terms::TermsGate>),
     )
     .instrument(info_span!("main"))
     .await;

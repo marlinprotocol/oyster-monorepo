@@ -354,6 +354,20 @@ Required args:
 - `--contract-address`: Address of KMS verification contract
 - `--image-id`: Image ID of the enclave
 
+#### `terms sign`
+For operators. Signs a version of your operator terms with the provider key and prints the entry to add to the control plane terms file (`--terms-file`). The document is fetched from `--terms-url` and hashed with sha256.
+
+Required args:
+- `--wallet-private-key` or `--wallet-file`: Provider private key, hex encoded with or without `0x` prefix; `--wallet-file` is the path of a file that contains the key
+- `--terms-url`: URL the terms document is served at
+- `--terms-version`: Version label, e.g. `2`
+- `--effective-at`: Unix time from which this version is in effect
+
+Optional args:
+- `--document`: Local copy of the document to hash instead of fetching the URL, it must be byte for byte what the URL serves
+- `--operator`: Provider address registered on the market, defaults to the wallet address
+- `--chain-id`: Chain ID of the signing domain (default: 42161)
+
 ### Example
 
 ```bash

@@ -10,6 +10,7 @@ pub mod log;
 pub mod register;
 pub mod simulate;
 pub mod stop;
+pub mod terms;
 pub mod update;
 pub mod upload;
 pub mod verify;
