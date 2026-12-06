@@ -79,6 +79,7 @@ Below are the steps for developing and testing your oyster-serverless functions.
 
     **Arguments:**
     - `input-file` (Optional) : Input file path for the workerd program.
+    - `image` (Optional) : Docker image that runs workerd. By default, the first run builds the image `oyster-serverless-workerd` locally from the Dockerfile in `workerd-docker-setup`, with the same workerd binary the executors run, and later runs reuse it.
 
 
 
