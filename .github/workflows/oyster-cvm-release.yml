@@ -1,13 +1,20 @@
-# Builds the oyster-cvm binaries for a release tag and attaches them to a GitHub Release.
-# Run it by hand from the Actions tab with a tag such as oyster-cvm-v5.1.0.
+# Builds the oyster-cvm binaries, tags the commit and publishes a GitHub Release.
+# Run it by hand from the Actions tab with a version such as 5.2.0. It builds the tip of
+# master (or the ref you give), and creates the oyster-cvm-vX.Y.Z tag on that exact commit
+# only after every binary builds and reports that version.
 name: oyster-cvm release
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag, oyster-cvm-vX.Y.Z (it must already exist)"
+      version:
+        description: "Version, X.Y.Z (creates the tag oyster-cvm-vX.Y.Z)"
         required: true
+        type: string
+      ref:
+        description: "Branch or commit to build"
+        required: true
+        default: master
         type: string
 
 permissions:
@@ -17,23 +24,33 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+      sha: ${{ steps.check.outputs.sha }}
     steps:
-      - name: Check the tag
-        id: version
+      - name: Check the version and resolve the commit
+        id: check
         env:
-          TAG: ${{ inputs.tag }}
+          VERSION: ${{ inputs.version }}
+          REF: ${{ inputs.ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! [[ "$TAG" =~ ^oyster-cvm-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-            echo "::error::tag must look like oyster-cvm-v5.1.0, got $TAG"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::version must look like 5.2.0, got $VERSION"
             exit 1
           fi
-          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null; then
-            echo "::error::tag $TAG does not exist"
+          tag="oyster-cvm-v$VERSION"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::tag $tag already exists"
             exit 1
           fi
-          echo "version=${BASH_REMATCH[1]}" >> "$GITHUB_OUTPUT"
+          sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/$REF" --jq .sha)"
+          echo "building $REF at $sha as $tag"
+          {
+            echo "version=$VERSION"
+            echo "tag=$tag"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -54,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ needs.check.outputs.sha }}
           persist-credentials: false
 
       - uses: cachix/install-nix-action@17fe5fb4a23ad6cbbe47d6b3f359611ad276644c # v31.4.0
@@ -99,9 +116,10 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Attach the binaries to the release
+      - name: Tag the commit and publish the release
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.check.outputs.tag }}
+          SHA: ${{ needs.check.outputs.sha }}
           VERSION: ${{ needs.check.outputs.version }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -109,10 +127,7 @@ jobs:
           cat ./*.sha256 > SHA256SUMS
           rm ./*.sha256
           cat SHA256SUMS
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" ./* --clobber -R "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" ./* -R "$GITHUB_REPOSITORY" \
-              --title "oyster-cvm v$VERSION" \
-              --notes "oyster-cvm v$VERSION binaries for Linux (x86_64, arm64) and macOS (Apple silicon). Checksums are in SHA256SUMS."
-          fi
+          gh release create "$TAG" ./* -R "$GITHUB_REPOSITORY" \
+            --target "$SHA" \
+            --title "oyster-cvm v$VERSION" \
+            --notes "oyster-cvm v$VERSION binaries for Linux (x86_64, arm64) and macOS (Apple silicon). Checksums are in SHA256SUMS."
